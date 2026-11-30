@@ -21,6 +21,7 @@ CLASS_NAMES = ["NOR", "F&S", "SD", "MY", "AP", "BN", "UN", "IM"]
 class Manifest:
     paths: tuple[str, ...]
     labels: np.ndarray
+    morphology: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -103,13 +104,16 @@ class LabeledDataset(Dataset):
         idx = int(self.indices[i]); path = self.manifest.paths[idx]
         with Image.open(path) as im:
             image = self.transform(im.convert('RGB'))
+        if self.manifest.morphology is not None:
+            image = (image, torch.from_numpy(self.manifest.morphology[idx]))
         return image, int(self.manifest.labels[idx]), idx
 
 
 class UnlabeledDataset(Dataset):
     """Important: acquisitions cannot access hidden labels through this dataset."""
-    def __init__(self, paths: tuple[str, ...], indices: Sequence[int], transform):
+    def __init__(self, paths: tuple[str, ...], indices: Sequence[int], transform, morphology=None):
         self.paths = paths
+        self.morphology = morphology
         self.indices = np.asarray(indices, dtype=np.int64)
         self.transform = transform
 
@@ -120,6 +124,8 @@ class UnlabeledDataset(Dataset):
         idx = int(self.indices[i])
         with Image.open(self.paths[idx]) as im:
             image = self.transform(im.convert('RGB'))
+        if self.morphology is not None:
+            image = (image, torch.from_numpy(self.morphology[idx]))
         return image, idx
 
 

@@ -19,7 +19,7 @@ def seed_everything(seed, deterministic=False):
         torch.backends.cudnn.benchmark = False
 
 
-def make_model(backend='timm', pretrained=True, num_classes=8):
+def _make_rgb_model(backend='timm', pretrained=True, num_classes=8):
     if backend == 'timm':
         # Unmodified ORIGINAL src/models/model.py -> timm.models.resnet.resnet50
         # Passing pretrained=True is supported through **kwargs.
@@ -32,6 +32,20 @@ def make_model(backend='timm', pretrained=True, num_classes=8):
         from torchvision.models import resnet50, ResNet50_Weights
         return _tv_pretrained(num_classes) if pretrained else resnet50(weights=None, num_classes=num_classes)
     raise ValueError(f"Unknown backend: {backend}")
+
+
+def make_model(backend='timm', pretrained=True, num_classes=8, morphology=False):
+    model = _make_rgb_model(backend, pretrained, num_classes)
+    if morphology:
+        from morphology.model import MorphologyFusion
+        model = MorphologyFusion(model, num_classes)
+    return model
+
+
+def move_inputs(images, device):
+    if isinstance(images, (list, tuple)):
+        return tuple(x.to(device, non_blocking=True) for x in images)
+    return images.to(device, non_blocking=True)
 
 
 def _tv_pretrained(num_classes):
@@ -94,7 +108,7 @@ def inference(model, loader, device, want_features=False):
             all_targets.extend(labels.numpy().tolist())
         else:
             images, indices = batch
-        images = images.to(device, non_blocking=True)
+        images = move_inputs(images, device)
         with torch.autocast(device_type='cuda', enabled=str(device).startswith('cuda')):
             logits, features = forward_model(model, images, want_features)
         all_probs.append(logits.float().softmax(1).cpu().numpy())
@@ -150,7 +164,7 @@ def train_round(model, train_ds, val_ds, cfg, output_dir, device, round_seed):
                                    seed=round_seed + epoch, device=device)
         model.train(); loss_sum, n = 0., 0
         for images, labels, _ in train_loader:
-            images = images.to(device, non_blocking=True)
+            images = move_inputs(images, device)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type='cuda', enabled=str(device).startswith('cuda')):

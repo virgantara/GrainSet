@@ -55,6 +55,9 @@ def args_parser():
                    help='timm uses original repo src/models/model.py; torchvision is a debug fallback')
     p.add_argument('--pretrained', action=argparse.BooleanOptionalAction, default=True,
                    help='ImageNet supervised initialization, NO BYOL')
+    p.add_argument('--morphology-cache', default=None, help='Enable 30-D image-only morphology fusion from offline cache')
+    p.add_argument('--baseline-reference', default=None, help='Existing ResNet50 single-budget output directory or ZIP; required for morphology PAL')
+    p.add_argument('--replay-selection', action='store_true', help='Reuse baseline labeled IDs for every method; representation-only control')
     p.add_argument('--batch-size', type=int, default=32)
     p.add_argument('--pool-batch-size', type=int, default=128)
     p.add_argument('--epochs', type=int, default=50)
@@ -93,6 +96,10 @@ def args_parser():
             p.error('Single run accepts ONE seed. Use --seed 42.')
     if args.continue_from_pct is not None and args.single_pct is None:
         p.error('--continue-from-pct is only valid with --single-pct')
+    if args.morphology_cache and (args.single_pct is None or not args.baseline_reference):
+        p.error('Morphology PAL requires --single-pct and --baseline-reference')
+    if not args.morphology_cache and (args.baseline_reference or args.replay_selection):
+        p.error('Reference/replay options require --morphology-cache')
     return args
 
 
@@ -125,6 +132,12 @@ def config_key(args, data_root):
                   candidate_multiplier=args.candidate_multiplier, deterministic=args.deterministic,
                   start_pct=args.start_pct, max_pct=args.max_pct, step_pct=args.step_pct,
                   bag_repetitions=args.bag_repetitions, bag_sizes=args.bag_sizes, bag_rates=args.bag_rates)
+    if args.morphology_cache:
+        fields['morphology'] = {'architecture': 'resnet50_morph30_mlp64',
+                                'cache_sha256': args.morphology_digest,
+                                'reference': str(Path(args.baseline_reference).resolve()),
+                                'selection_protocol': 'replay' if args.replay_selection else 'independent',
+                                'descriptor_view': 'original_unaugmented_image'}
     return fields
 
 
@@ -150,7 +163,7 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
     pool = complement(len(manifest), labeled)
     if method == 'random':
         return select_indices('random', pool, n_required, None, None, seed+10007*round_i)
-    unlabeled = UnlabeledDataset(manifest.paths, pool, eval_tf)
+    unlabeled = UnlabeledDataset(manifest.paths, pool, eval_tf, manifest.morphology)
     loader = make_loader(unlabeled, args.pool_batch_size, args.workers, device=device)
     observed, labels, probabilities, embeddings = inference(
         model, loader, device, want_features=(method == 'hybrid'))
@@ -264,7 +277,7 @@ def run_single_warmup(seed, train, val, args, device, train_tf, eval_tf,
     print(f'\n[warmup seed={seed}] Train ResNet50 on {len(initial_indices)} initial labels', flush=True)
     round_seed = int(seed) + 300003
     seed_everything(round_seed, args.deterministic)
-    model = make_model(args.backend, pretrained=args.pretrained and not (warm_dir/'last.pt').exists()).to(device)
+    model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=args.pretrained and not (warm_dir/'last.pt').exists()).to(device)
     info = train_round(model,
                        LabeledDataset(train, initial_indices, train_tf),
                        LabeledDataset(val, np.arange(len(val)), eval_tf),
@@ -290,6 +303,30 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         raise ValueError('Initial labeled count must be >=1 and <= target')
     initial = single_init_indices(len(train), seed, start_count)
     settings = single_settings(args)
+    reference = None
+    if args.morphology_cache and target == start_count:
+        from morphology.reference import Reference
+        ref = Reference(args.baseline_reference)
+        try:
+            baseline_initial = ref.stage(5, 'random', seed, train, args.data_root, settings)['initial_indices']
+        finally:
+            ref.close()
+        if baseline_initial != initial:
+            raise ValueError('Initial 2% IDs differ from baseline')
+    if args.morphology_cache and target > start_count:
+        from morphology.reference import Reference
+        ref = Reference(args.baseline_reference)
+        try:
+            reference = ref.stage(args.single_pct, method, seed, train, args.data_root, settings)
+        finally:
+            ref.close()
+        if reference['initial_indices'] != initial:
+            raise ValueError('Initial permutation differs from baseline initial IDs')
+        baseline_parent = reference.get('continued_from_pct')
+        if args.single_pct == 50 and method == 'entropy' and baseline_parent != 40:
+            raise ValueError('Baseline Entropy 50% does not continue from 40%; repair baseline before comparison')
+        if args.continue_from_pct != (baseline_parent or args.single_initial_pct):
+            raise ValueError(f'Baseline lineage requires parent {baseline_parent or args.single_initial_pct}%')
     out = output_root/method/f'seed_{seed}'
     out.mkdir(parents=True, exist_ok=True)
     result_file = out/'result.json'
@@ -343,11 +380,32 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             raise AssertionError('Saved acquired sample count is inconsistent')
         print(f'[single {method} seed={seed}] Reusing saved selection {args.single_pct}%')
     else:
-        if args.continue_from_pct is not None:
+        if reference is not None and (method == 'random' or args.replay_selection):
+            old_pct = args.continue_from_pct
+            if old_pct == args.single_initial_pct:
+                previous = initial
+            else:
+                prev_dir = output_root.parent/f'single_{old_pct}pct'/method/f'seed_{seed}'
+                if not (prev_dir/'result.json').is_file():
+                    raise FileNotFoundError(f'Complete parent first: {prev_dir}')
+                prev_result = json.loads((prev_dir/'result.json').read_text())
+                if any(prev_result['config'].get(k)!=v for k,v in config_key(args,args.data_root).items()):
+                    raise ValueError('Parent configuration mismatch')
+                previous = json.loads((prev_dir/'selection.json').read_text())['labeled_indices']
+            labeled = reference['labeled_indices']
+            prev_count = len(previous)
+            if prev_count != round(len(train)*old_pct/100) or not set(previous).issubset(labeled):
+                raise ValueError('Baseline selection is not progressive from requested parent')
+            previous_set = set(previous)
+            queried = [i for i in labeled if i not in previous_set]
+            print(f'[reference replay] {method}: identical baseline labeled IDs ({target})')
+        elif args.continue_from_pct is not None:
             old_pct = int(args.continue_from_pct)
             if not (1 <= old_pct < args.single_pct):
                 raise ValueError('--continue-from-pct must be lower than --single-pct')
             prev_dir = output_root.parent/f'single_{old_pct}pct'/method/f'seed_{seed}'
+            if reference is not None and old_pct == args.single_initial_pct:
+                prev_dir = output_root.parent/f'single_{old_pct}pct'/'random'/f'seed_{seed}'
             prev_selection = prev_dir/'selection.json'
             prev_result = prev_dir/'result.json'
             prev_checkpoint = prev_dir/'best.pt'
@@ -360,7 +418,8 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                     f'Run --single-pct {old_pct} --method {method} --seed {seed} first.')
             sel = json.loads(prev_selection.read_text(encoding='utf8'))
             result = json.loads(prev_result.read_text(encoding='utf8'))
-            if sel.get('method') != method or int(sel.get('seed', -1)) != seed:
+            expected_method = 'random' if reference is not None and old_pct == args.single_initial_pct else method
+            if sel.get('method') != expected_method or int(sel.get('seed', -1)) != seed:
                 raise RuntimeError('Previous selection does not match method or seed')
             # Prevent silently comparing AL runs with differing model/training settings.
             prev_cfg = result.get('config', {})
@@ -378,12 +437,12 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             needed = target-prev_count
             if method == 'random':
                 queried = acquire(None, train, previous, needed, method, args,
-                                  eval_tf, device, seed, round_i=args.single_pct).tolist()
+                                  eval_tf, device, seed, round_i=(1 if reference is not None and reference.get('continued_from_pct') is None else args.single_pct)).tolist()
             else:
-                query_model = make_model(args.backend, pretrained=False).to(device)
+                query_model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=False).to(device)
                 load_weights(query_model, prev_checkpoint, device)
                 queried = acquire(query_model, train, previous, needed, method, args,
-                                  eval_tf, device, seed, round_i=args.single_pct).tolist()
+                                  eval_tf, device, seed, round_i=(1 if reference is not None and reference.get('continued_from_pct') is None else args.single_pct)).tolist()
                 del query_model
                 if str(device).startswith('cuda'): torch.cuda.empty_cache()
             labeled = previous + queried
@@ -402,7 +461,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 # first train 2%, then use --continue-from-pct 2.
                 checkpoint = run_single_warmup(seed, train, val, args, device,
                                               train_tf, eval_tf, initial, output_root)
-                query_model = make_model(args.backend, pretrained=False).to(device)
+                query_model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=False).to(device)
                 load_weights(query_model, checkpoint, device)
                 queried = acquire(query_model, train, initial, target-start_count,
                                   method, args, eval_tf, device, seed, round_i=1).tolist()
@@ -424,7 +483,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
           f'({target} labels); initial={start_count}, queried={len(queried)}', flush=True)
     round_seed = int(seed) + 300003
     seed_everything(round_seed, args.deterministic)
-    model = make_model(args.backend, pretrained=args.pretrained and not (out/'last.pt').exists()).to(device)
+    model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=args.pretrained and not (out/'last.pt').exists()).to(device)
     tic = time.perf_counter()
     info = train_round(model, LabeledDataset(train, labeled, train_tf),
                        LabeledDataset(val, np.arange(len(val)), eval_tf),
@@ -492,7 +551,7 @@ def run_al(method, seed, train, val, test, args, device, train_tf, eval_tf, sche
                 new_ids = acquire(None, train, labeled, needed, method, args,
                                   eval_tf, device, seed, i).tolist()
             else:
-                previous_model = make_model(args.backend, pretrained=False).to(device)
+                previous_model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=False).to(device)
                 load_weights(previous_model, previous, device)
                 new_ids = acquire(previous_model, train, labeled, needed, method, args,
                                   eval_tf, device, seed, i).tolist()
@@ -510,7 +569,7 @@ def run_al(method, seed, train, val, test, args, device, train_tf, eval_tf, sche
               f'count={len(updated)} (+{needed}), pool={len(train)-len(updated)}', flush=True)
         round_seed = int(seed) + 300003  # exactly same random init across rounds and methods
         seed_everything(round_seed, args.deterministic)
-        model = make_model(args.backend, pretrained=args.pretrained and not (round_dir/'last.pt').exists()).to(device)
+        model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=args.pretrained and not (round_dir/'last.pt').exists()).to(device)
         # If checkpoint exists from interrupted training, model loads it in train_round.
         tic = time.perf_counter()
         train_ds = LabeledDataset(train, updated, train_tf)
@@ -559,7 +618,7 @@ def run_full(seed, train, val, test, args, device, train_tf, eval_tf, output_roo
     print(f'\n[full_supervised seed={seed}] 100%, n={len(train)}', flush=True)
     round_seed = int(seed)+300003
     seed_everything(round_seed, args.deterministic)
-    model = make_model(args.backend, pretrained=args.pretrained and not (full_dir/'last.pt').exists()).to(device)
+    model = make_model(args.backend, morphology=bool(args.morphology_cache), pretrained=args.pretrained and not (full_dir/'last.pt').exists()).to(device)
     t = time.perf_counter()
     info = train_round(model,
                        LabeledDataset(train, np.arange(len(train)), train_tf),
@@ -602,6 +661,23 @@ def main():
     val = read_manifest(args.data_root, 'val')
     test = read_manifest(args.data_root, 'test')
     verify_manifests(train, val, test, check_files=not args.skip_file_check and not args.dry_run)
+    if args.morphology_cache:
+        from morphology.cache import attach, digest
+        cache = Path(args.morphology_cache).expanduser().resolve()
+        args.morphology_digest = digest(cache)
+        manifests = attach(data_root, {'train':train,'val':val,'test':test}, cache)
+        train,val,test = (manifests[s] for s in ('train','val','test'))
+        if args.single_pct == args.single_initial_pct and args.methods != ['random']:
+            raise ValueError('Use random for the shared initial morphology warmup')
+        if Path(args.output).resolve() == Path(args.baseline_reference).resolve():
+            raise ValueError('Morphology output must differ from baseline reference')
+        # Refuse mixing architectures even when different methods/stages are requested.
+        for existing in Path(args.output).glob('single_*pct/*/seed_*/result.json'):
+            cfg = json.loads(existing.read_text())['config']
+            if cfg.get('morphology') != config_key(args,args.data_root)['morphology']:
+                raise ValueError(f'Output contains incompatible experiment: {existing}')
+        print('Morphology fusion enabled; original-image descriptors + baseline RGB augmentation')
+
     if args.single_pct is not None:
         count = round(len(train) * args.single_pct / 100)
         initial_count = round(len(train) * args.single_initial_pct / 100)
