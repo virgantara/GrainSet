@@ -1,0 +1,14 @@
+Runs: 6 | Methods: 1 | Seeds: [42] | Budgets: [5, 10, 20, 30, 40, 50]
+Validation metrics only; _warmup folders are excluded (not method-level evaluations).
+AULC: trapezoidal integral over requested budgets; normalized by budget span, not by 100. No missing-point interpolation.
+AULC uses complete curves only; compare identical seed sets for formal multi-seed comparisons.
+Gain: method minus baseline for scores; baseline minus method for errors. Positive is better.
+Label efficiency: first observed target hit, not interpolated or necessarily sustained.
+Cost: reported training_seconds only; warm-up/acquisition/inference costs unavailable. Observed cost includes every saved stage; lineage cost follows declared parent.
+Standard deviations are sample SD (ddof=1); undefined at n=1. No statistical significance testing.
+Protocol flags remain visible; all recorded points are included in descriptive AULC.
+Missing method/seed/budget combinations: 0
+Flagged runs: 0
+Empty DataFrame
+Columns: [method, seed, label_pct, expected_previous_pct, continued_from_pct, previous_observed_pct, lost_previous_samples, new_since_previous_observed, acquired, status, flags]
+Index: []

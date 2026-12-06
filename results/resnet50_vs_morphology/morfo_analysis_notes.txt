@@ -1,0 +1,4 @@
+Warm-up excluded from primary AULC; saved separately.
+Missing runs are not imputed. Comparison stops at first missing or mismatched lineage stage.
+Single-seed results are descriptive; validation is not independent testing.
+random seed 42: compared [5, 10, 20, 30, 40, 50]; nAULC only comparable on identical intervals.

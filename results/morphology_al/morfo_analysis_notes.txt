@@ -1,0 +1,3 @@
+Warm-up excluded from primary AULC; saved separately.
+Missing runs are not imputed. Comparison stops at first missing or mismatched lineage stage.
+Single-seed results are descriptive; validation is not independent testing.
