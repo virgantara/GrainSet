@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-METHODS = ("random", "least_confidence", "entropy", "margin", "hybrid")
+METHODS = ("random", "least_confidence", "entropy", "margin", "hybrid", "uherding_margin")
 
 
 def scores(prob: np.ndarray, method: str) -> np.ndarray:

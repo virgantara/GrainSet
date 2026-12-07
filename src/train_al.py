@@ -67,6 +67,9 @@ def args_parser():
     p.add_argument('--workers', type=int, default=0,
                    help='DataLoader worker processes; 0 (default) prevents Too many open files.')
     p.add_argument('--image-size', type=int, default=224)
+    p.add_argument('--uherding-radius', type=float, default=0.0, help='RBF bandwidth; 0=adaptive')
+    p.add_argument('--uherding-temperature', type=float, default=1.0)
+    p.add_argument('--uherding-device', choices=['model','cpu'], default='model')
     p.add_argument('--candidate-multiplier', type=int, default=3)
     p.add_argument('--keep-checkpoints', choices=['latest','all'], default='latest')
     p.add_argument('--device', default='auto', help='auto, cuda, cuda:0 or cpu')
@@ -86,7 +89,7 @@ def args_parser():
             p.error('Use --seed OR --seeds, not both')
         args.seeds = [args.seed]
     if args.methods is None:
-        args.methods = ['random'] if args.single_pct is not None else list(METHODS)
+        args.methods = ['random'] if args.single_pct is not None else [m for m in METHODS if m != "uherding_margin"]
     if args.seeds is None:
         args.seeds = [42] if args.single_pct is not None else [42, 123, 509]
     if args.single_pct is not None:
@@ -100,6 +103,11 @@ def args_parser():
         p.error('Morphology PAL requires --single-pct and --baseline-reference')
     if not args.morphology_cache and (args.baseline_reference or args.replay_selection):
         p.error('Reference/replay options require --morphology-cache')
+    if "uherding_margin" in args.methods:
+        if args.single_pct is None or args.continue_from_pct is None or args.replay_selection:
+            p.error("UHerding requires progressive single-budget mode, without replay")
+        if args.single_pct <= args.single_initial_pct:
+            p.error("Use random for the shared warmup")
     return args
 
 
@@ -132,6 +140,9 @@ def config_key(args, data_root):
                   candidate_multiplier=args.candidate_multiplier, deterministic=args.deterministic,
                   start_pct=args.start_pct, max_pct=args.max_pct, step_pct=args.step_pct,
                   bag_repetitions=args.bag_repetitions, bag_sizes=args.bag_sizes, bag_rates=args.bag_rates)
+    if 'uherding_margin' in getattr(args, 'methods', []):
+        fields['uherding'] = dict(version='classifier_v1', radius=args.uherding_radius,
+                                  temperature=args.uherding_temperature, device=args.uherding_device)
     if args.morphology_cache:
         fields['morphology'] = {'architecture': 'resnet50_morph30_mlp64',
                                 'cache_sha256': args.morphology_digest,
@@ -160,17 +171,37 @@ def evaluate_and_save(model, manifest, eval_transform, args, device, output_dir,
 
 
 def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device, seed, round_i):
+    acquisition_start = time.perf_counter()
     pool = complement(len(manifest), labeled)
     if method == 'random':
         return select_indices('random', pool, n_required, None, None, seed+10007*round_i)
     unlabeled = UnlabeledDataset(manifest.paths, pool, eval_tf, manifest.morphology)
     loader = make_loader(unlabeled, args.pool_batch_size, args.workers, device=device)
     observed, labels, probabilities, embeddings = inference(
-        model, loader, device, want_features=(method == 'hybrid'))
+        model, loader, device, want_features=(method in {'hybrid','uherding_margin'}))
     if len(labels):
         raise AssertionError('Unlabeled inference must not expose ground-truth labels')
     if not np.array_equal(observed, pool):
         raise AssertionError('Unexpected pool inference order')
+    if method == 'uherding_margin':
+        from al.uherding import query
+        # Use the same checkpoint to embed L and U; no ground-truth labels passed.
+        del loader, unlabeled
+        labeled_ids = np.asarray(labeled,dtype=np.int64)
+        ld = UnlabeledDataset(manifest.paths, labeled_ids, eval_tf, manifest.morphology)
+        ll = make_loader(ld, args.pool_batch_size, args.workers, device=device)
+        seen, hidden, _, labeled_features = inference(model,ll,device,want_features=True)
+        if len(hidden) or not np.array_equal(seen,labeled_ids):
+            raise AssertionError('Labeled feature order changed')
+        if str(device).startswith('cuda'): torch.cuda.empty_cache()
+        inference_seconds = time.perf_counter() - acquisition_start
+        selected, diagnostics = query(probabilities, embeddings, labeled_features,
+            n_required, device=device if args.uherding_device=='model' else 'cpu',
+            radius=args.uherding_radius, temperature=args.uherding_temperature)
+        diagnostics['inference_seconds'] = inference_seconds
+        diagnostics['total_acquisition_seconds'] = time.perf_counter() - acquisition_start
+        args.uherding_diagnostics = diagnostics
+        return pool[selected]
     return select_indices(method, pool, n_required, probabilities, embeddings,
                           seed=seed+10007*round_i,
                           candidate_multiplier=args.candidate_multiplier)
@@ -317,7 +348,10 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         from morphology.reference import Reference
         ref = Reference(args.baseline_reference)
         try:
-            reference = ref.stage(args.single_pct, method, seed, train, args.data_root, settings)
+            # Margin reference supplies only protocol/initial-ID validation for UHerding.
+            reference_method = 'margin' if method == 'uherding_margin' else method
+            reference_settings = {k:v for k,v in settings.items() if k!='uherding'}
+            reference = ref.stage(args.single_pct, reference_method, seed, train, args.data_root, reference_settings)
         finally:
             ref.close()
         if reference['initial_indices'] != initial:
@@ -404,7 +438,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             if not (1 <= old_pct < args.single_pct):
                 raise ValueError('--continue-from-pct must be lower than --single-pct')
             prev_dir = output_root.parent/f'single_{old_pct}pct'/method/f'seed_{seed}'
-            if reference is not None and old_pct == args.single_initial_pct:
+            if (reference is not None or method == 'uherding_margin') and old_pct == args.single_initial_pct:
                 prev_dir = output_root.parent/f'single_{old_pct}pct'/'random'/f'seed_{seed}'
             prev_selection = prev_dir/'selection.json'
             prev_result = prev_dir/'result.json'
@@ -418,13 +452,14 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                     f'Run --single-pct {old_pct} --method {method} --seed {seed} first.')
             sel = json.loads(prev_selection.read_text(encoding='utf8'))
             result = json.loads(prev_result.read_text(encoding='utf8'))
-            expected_method = 'random' if reference is not None and old_pct == args.single_initial_pct else method
+            expected_method = 'random' if (reference is not None or method == 'uherding_margin') and old_pct == args.single_initial_pct else method
             if sel.get('method') != expected_method or int(sel.get('seed', -1)) != seed:
                 raise RuntimeError('Previous selection does not match method or seed')
             # Prevent silently comparing AL runs with differing model/training settings.
             prev_cfg = result.get('config', {})
             current_cfg = config_key(args, args.data_root)
-            if any(prev_cfg.get(k) != v for k, v in current_cfg.items()):
+            if any(prev_cfg.get(k) != v for k, v in current_cfg.items()
+                   if not (method == 'uherding_margin' and old_pct == args.single_initial_pct and k == 'uherding')):
                 raise RuntimeError('Training hyperparameters differ from previous percentage. '
                                    'Use the same parameters and output directory.')
             previous = [int(i) for i in sel['labeled_indices']]
@@ -478,6 +513,8 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                      'previous_labeled_count': prev_count,
                      'continued_from_pct': args.continue_from_pct,
                      'labeled_indices': labeled}, selection_file)
+    if method == 'uherding_margin' and hasattr(args, 'uherding_diagnostics'):
+        atomic_json(args.uherding_diagnostics, out/'acquisition_diagnostics.json')
     save_single_sample_list(out/'labeled_samples.csv', train, labeled)
     print(f'\n[single {method} seed={seed}] Target={args.single_pct}% '
           f'({target} labels); initial={start_count}, queried={len(queried)}', flush=True)

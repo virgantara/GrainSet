@@ -7,3 +7,4 @@ timm
 torch
 torchvision
 torchaudio
+scikit-learn
