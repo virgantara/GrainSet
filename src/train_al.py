@@ -24,6 +24,9 @@ from al.engine import (classify, inference, load_weights, make_loader,
 from al.purity import bag_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
+TYPICLUST_METHODS = {"typiclust_classifier", "typiclust_morphology"}
+from al.tailor import METHODS as TAILOR_METHODS, ARMS as TAILOR_ARMS, VERSION as TAILOR_VERSION
+MODERN_METHODS = TYPICLUST_METHODS | {"uherding_margin"} | TAILOR_METHODS
 
 
 def args_parser():
@@ -70,6 +73,9 @@ def args_parser():
     p.add_argument('--uherding-radius', type=float, default=0.0, help='RBF bandwidth; 0=adaptive')
     p.add_argument('--uherding-temperature', type=float, default=1.0)
     p.add_argument('--uherding-device', choices=['model','cpu'], default='model')
+    p.add_argument('--typiclust-max-clusters', type=int, default=500)
+    p.add_argument('--typiclust-threads', type=int, default=4)
+    p.add_argument('--tailor-gamma', type=float, default=0.9)
     p.add_argument('--candidate-multiplier', type=int, default=3)
     p.add_argument('--keep-checkpoints', choices=['latest','all'], default='latest')
     p.add_argument('--device', default='auto', help='auto, cuda, cuda:0 or cpu')
@@ -89,7 +95,7 @@ def args_parser():
             p.error('Use --seed OR --seeds, not both')
         args.seeds = [args.seed]
     if args.methods is None:
-        args.methods = ['random'] if args.single_pct is not None else [m for m in METHODS if m != "uherding_margin"]
+        args.methods = ['random'] if args.single_pct is not None else [m for m in METHODS if m not in MODERN_METHODS]
     if args.seeds is None:
         args.seeds = [42] if args.single_pct is not None else [42, 123, 509]
     if args.single_pct is not None:
@@ -108,6 +114,16 @@ def args_parser():
             p.error("UHerding requires progressive single-budget mode, without replay")
         if args.single_pct <= args.single_initial_pct:
             p.error("Use random for the shared warmup")
+    if TYPICLUST_METHODS.intersection(args.methods):
+        if args.single_pct is None or args.continue_from_pct is None or args.replay_selection:
+            p.error('TypiClust requires progressive single-budget mode, without replay')
+        if args.single_pct <= args.single_initial_pct or args.typiclust_max_clusters < 1 or args.typiclust_threads < 1:
+            p.error('Invalid TypiClust budget or settings')
+        if 'typiclust_morphology' in args.methods and not args.morphology_cache:
+            p.error('Raw morphology acquisition requires morphology cache and fusion classifier')
+    if TAILOR_METHODS.intersection(args.methods):
+        if args.single_pct is None or args.continue_from_pct is None or args.replay_selection or args.single_pct <= args.single_initial_pct or not 0 < args.tailor_gamma <= 1:
+            p.error("TAILOR requires progressive single-budget mode, no replay, gamma in (0,1]")
     return args
 
 
@@ -143,6 +159,13 @@ def config_key(args, data_root):
     if 'uherding_margin' in getattr(args, 'methods', []):
         fields['uherding'] = dict(version='classifier_v1', radius=args.uherding_radius,
                                   temperature=args.uherding_temperature, device=args.uherding_device)
+    if TYPICLUST_METHODS.intersection(getattr(args, 'methods', [])):
+        fields['typiclust'] = dict(version='grainset_v1', max_clusters=args.typiclust_max_clusters,
+                                  threads=args.typiclust_threads,
+                                  feature_space='raw_standardized_morphology' if 'typiclust_morphology' in args.methods else 'l2_classifier',
+                                  backend='sklearn_cpu', n_init=3)
+    if TAILOR_METHODS.intersection(getattr(args, 'methods', [])):
+        fields['tailor'] = dict(version=TAILOR_VERSION, arms=list(TAILOR_ARMS), gamma=args.tailor_gamma)
     if args.morphology_cache:
         fields['morphology'] = {'architecture': 'resnet50_morph30_mlp64',
                                 'cache_sha256': args.morphology_digest,
@@ -175,6 +198,33 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
     pool = complement(len(manifest), labeled)
     if method == 'random':
         return select_indices('random', pool, n_required, None, None, seed+10007*round_i)
+    if method in TYPICLUST_METHODS:
+        from al.typiclust import query
+        labeled_ids = np.asarray(labeled, dtype=np.int64)
+        if method == 'typiclust_morphology':
+            if manifest.morphology is None:
+                raise ValueError('Missing morphology descriptors')
+            u_features, l_features = manifest.morphology[pool], manifest.morphology[labeled_ids]
+        else:
+            def embed(ids):
+                ds = UnlabeledDataset(manifest.paths, ids, eval_tf, manifest.morphology)
+                loader = make_loader(ds, args.pool_batch_size, args.workers, device=device)
+                observed, hidden, _, features = inference(model, loader, device, want_features=True)
+                if len(hidden) or not np.array_equal(observed, ids):
+                    raise AssertionError('TypiClust feature order/label isolation failed')
+                return features
+            u_features, l_features = embed(pool), embed(labeled_ids)
+            if str(device).startswith('cuda'): torch.cuda.synchronize(device)
+        inference_seconds = time.perf_counter()-acquisition_start
+        print(f'[TypiClust] feature space {u_features.shape}; beginning clustering', flush=True)
+        selected, diagnostics = query(u_features, l_features, n_required,
+            seed=seed+10007*args.single_pct, max_clusters=args.typiclust_max_clusters,
+            threads=args.typiclust_threads, normalize=method=='typiclust_classifier')
+        diagnostics.update(inference_seconds=inference_seconds, feature_space=method,
+                           total_acquisition_seconds=time.perf_counter()-acquisition_start)
+        args.typiclust_diagnostics = diagnostics
+        print(f'[TypiClust] selected {len(selected)} samples in {diagnostics["total_acquisition_seconds"]:.2f}s', flush=True)
+        return pool[selected]
     unlabeled = UnlabeledDataset(manifest.paths, pool, eval_tf, manifest.morphology)
     loader = make_loader(unlabeled, args.pool_batch_size, args.workers, device=device)
     observed, labels, probabilities, embeddings = inference(
@@ -183,6 +233,23 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
         raise AssertionError('Unlabeled inference must not expose ground-truth labels')
     if not np.array_equal(observed, pool):
         raise AssertionError('Unexpected pool inference order')
+    if method in TAILOR_METHODS:
+        from al.tailor import query, update, VERSION, ARMS
+        if str(device).startswith('cuda'): torch.cuda.synchronize(device)
+        inference_seconds = time.perf_counter()-acquisition_start
+        # Only already revealed labels enter the decision. Oracle is called after query.
+        previous_alpha = args.tailor_alpha
+        selected, arms, weights = query(pool, probabilities, manifest.labels[np.asarray(labeled)],
+            previous_alpha, n_required, seed=seed+10007*args.single_pct, method=method)
+        revealed = manifest.labels[selected]
+        alpha, counts = update(previous_alpha, arms, revealed, args.tailor_gamma)
+        args.tailor_record = dict(version=VERSION, arms=list(ARMS), gamma=args.tailor_gamma,
+            queried_indices=selected.tolist(), arm_indices=arms.tolist(), class_weights=weights.tolist(),
+            alpha_before=previous_alpha.tolist(), alpha_after=alpha.tolist(), arm_class_counts=counts.tolist(),
+            reward_sum=float(weights[revealed].sum()), inference_seconds=inference_seconds,
+            total_acquisition_seconds=time.perf_counter()-acquisition_start)
+        print('[TAILOR]', dict(zip(ARMS, counts.sum(1).tolist())), flush=True)
+        return selected
     if method == 'uherding_margin':
         from al.uherding import query
         # Use the same checkpoint to embed L and U; no ground-truth labels passed.
@@ -321,6 +388,62 @@ def run_single_warmup(seed, train, val, args, device, train_tf, eval_tf,
     return checkpoint
 
 
+def tailor_parent_state(output_root, method, seed, args, train, initial):
+    from al.tailor import initial_state, validate_record
+    alpha = initial_state()
+    previous = list(initial)
+    parent = args.continue_from_pct
+    chain = []
+    seen = set()
+    while parent != args.single_initial_pct:
+        if parent in seen or parent is None or not args.single_initial_pct < parent < args.single_pct:
+            raise ValueError('Invalid TAILOR lineage')
+        seen.add(parent)
+        stage = output_root.parent/f'single_{parent}pct'/method/f'seed_{seed}'
+        if not (stage/'result.json').is_file(): raise FileNotFoundError(stage/'result.json')
+        selection = json.loads((stage/'selection.json').read_text())
+        result = json.loads((stage/'result.json').read_text())
+        if selection['method'] != method or int(selection['seed']) != seed or selection['config'] != result['config']:
+            raise ValueError('TAILOR parent identity mismatch')
+        if any(result['config'].get(k) != v for k,v in config_key(args,args.data_root).items()):
+            raise ValueError('TAILOR parent config mismatch')
+        if len(selection['labeled_indices']) != round(len(train)*parent/100):
+            raise ValueError('TAILOR parent budget mismatch')
+        chain.append(selection)
+        parent = selection['continued_from_pct']
+    for selection in reversed(chain):
+        queried = selection['queried_indices']
+        if selection['labeled_indices'] != previous + queried or len(set(previous+queried)) != len(previous+queried):
+            raise ValueError('TAILOR parent selection mismatch')
+        if any(not 0 <= i < len(train) for i in queried): raise ValueError('TAILOR index out of range')
+        weights = 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
+        alpha = validate_record(selection['tailor_state'], queried, alpha, train.labels[queried], weights, args.tailor_gamma)
+        previous += queried
+    return alpha, previous
+
+
+def validate_tailor_selection(selection, previous, alpha, train, args):
+    from al.tailor import validate_record
+    queried = selection['queried_indices']
+    if selection['labeled_indices'] != previous + queried or len(set(previous+queried)) != len(previous+queried):
+        raise ValueError('TAILOR selection mismatch')
+    if any(not 0 <= i < len(train) for i in queried): raise ValueError('TAILOR index out of range')
+    weights = 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
+    validate_record(selection['tailor_state'], queried, alpha, train.labels[queried], weights, args.tailor_gamma)
+
+
+def write_tailor_artifacts(selection, out):
+    record = selection['tailor_state']
+    atomic_json(record, out/'tailor_state.json')
+    # State is canonical in selection.json; exports can be regenerated on resume.
+    atomic_json({k:v for k,v in record.items() if k not in {'queried_indices','arm_indices'}}, out/'acquisition_diagnostics.json')
+    csv_write(out/'tailor_arm_history.csv', [dict(arm=arm, acquired=sum(record['arm_class_counts'][i]),
+        reward=sum(n*w for n,w in zip(record['arm_class_counts'][i],record['class_weights'])),
+        **{f'class_{c}_count':n for c,n in enumerate(record['arm_class_counts'][i])},
+        **{f'alpha_after_{c}':v for c,v in enumerate(record['alpha_after'][i])})
+        for i,arm in enumerate(record['arms'])])
+
+
 def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, output_root):
     """Train exactly one TARGET labeled-budget classifier, no prior AL rounds.
 
@@ -348,9 +471,9 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         from morphology.reference import Reference
         ref = Reference(args.baseline_reference)
         try:
-            # Margin reference supplies only protocol/initial-ID validation for UHerding.
-            reference_method = 'margin' if method == 'uherding_margin' else method
-            reference_settings = {k:v for k,v in settings.items() if k!='uherding'}
+            # Margin reference supplies protocol/initial-ID validation for modern AL.
+            reference_method = 'margin' if method in MODERN_METHODS else method
+            reference_settings = {k:v for k,v in settings.items() if k not in {'uherding','typiclust','tailor'}}
             reference = ref.stage(args.single_pct, reference_method, seed, train, args.data_root, reference_settings)
         finally:
             ref.close()
@@ -365,6 +488,8 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
     out.mkdir(parents=True, exist_ok=True)
     result_file = out/'result.json'
     selection_file = out/'selection.json'
+    if method in TAILOR_METHODS:
+        args.tailor_alpha, tailor_previous = tailor_parent_state(output_root, method, seed, args, train, initial)
     if result_file.exists():
         saved = json.loads(result_file.read_text(encoding='utf8'))
         if not single_config_matches(saved['config'], settings):
@@ -396,6 +521,12 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 f'Changed settings at {result_file}. Cannot safely reuse existing '
                 f'{args.single_pct}% result ({reason}). Existing files are untouched. '
                 f'Use a different --output directory to retrain.')
+        if method in TAILOR_METHODS:
+            selection = json.loads(selection_file.read_text())
+            if selection['config'] != settings or selection['method'] != method or selection['seed'] != seed or len(selection['labeled_indices']) != target:
+                raise ValueError('TAILOR completed selection metadata mismatch')
+            validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
+            write_tailor_artifacts(selection, out)
         print(f'[single {method} seed={seed}] {args.single_pct}% already completed; skipping')
         return
 
@@ -438,13 +569,13 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             if not (1 <= old_pct < args.single_pct):
                 raise ValueError('--continue-from-pct must be lower than --single-pct')
             prev_dir = output_root.parent/f'single_{old_pct}pct'/method/f'seed_{seed}'
-            if (reference is not None or method == 'uherding_margin') and old_pct == args.single_initial_pct:
+            if (reference is not None or method in MODERN_METHODS) and old_pct == args.single_initial_pct:
                 prev_dir = output_root.parent/f'single_{old_pct}pct'/'random'/f'seed_{seed}'
             prev_selection = prev_dir/'selection.json'
             prev_result = prev_dir/'result.json'
             prev_checkpoint = prev_dir/'best.pt'
             # Random acquisition needs the previous selected pool, not model weights.
-            required = (prev_selection, prev_result) if method == 'random' else (prev_selection, prev_result, prev_checkpoint)
+            required = (prev_selection, prev_result) if method in {'random','typiclust_morphology'} else (prev_selection, prev_result, prev_checkpoint)
             missing = [str(f) for f in required if not f.is_file()]
             if missing:
                 raise FileNotFoundError(
@@ -452,14 +583,14 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                     f'Run --single-pct {old_pct} --method {method} --seed {seed} first.')
             sel = json.loads(prev_selection.read_text(encoding='utf8'))
             result = json.loads(prev_result.read_text(encoding='utf8'))
-            expected_method = 'random' if (reference is not None or method == 'uherding_margin') and old_pct == args.single_initial_pct else method
+            expected_method = 'random' if (reference is not None or method in MODERN_METHODS) and old_pct == args.single_initial_pct else method
             if sel.get('method') != expected_method or int(sel.get('seed', -1)) != seed:
                 raise RuntimeError('Previous selection does not match method or seed')
             # Prevent silently comparing AL runs with differing model/training settings.
             prev_cfg = result.get('config', {})
             current_cfg = config_key(args, args.data_root)
             if any(prev_cfg.get(k) != v for k, v in current_cfg.items()
-                   if not (method == 'uherding_margin' and old_pct == args.single_initial_pct and k == 'uherding')):
+                   if not (method in MODERN_METHODS and old_pct == args.single_initial_pct and k in {'uherding','typiclust','tailor'})):
                 raise RuntimeError('Training hyperparameters differ from previous percentage. '
                                    'Use the same parameters and output directory.')
             previous = [int(i) for i in sel['labeled_indices']]
@@ -468,9 +599,11 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 raise AssertionError('Previous labeled set size or uniqueness is invalid')
             if not set(initial).issubset(previous):
                 raise AssertionError('Previous labeled set differs from initial seed set')
+            if method in TAILOR_METHODS and previous != tailor_previous:
+                raise ValueError('TAILOR parent IDs differ from validated chain')
             prev_count = len(previous)
             needed = target-prev_count
-            if method == 'random':
+            if method in {'random','typiclust_morphology'}:
                 queried = acquire(None, train, previous, needed, method, args,
                                   eval_tf, device, seed, round_i=(1 if reference is not None and reference.get('continued_from_pct') is None else args.single_pct)).tolist()
             else:
@@ -508,13 +641,22 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             raise AssertionError('Selected pool has incorrect count / duplicates')
         if any(i < 0 or i >= len(train) for i in labeled):
             raise AssertionError('Selected pool contains out-of-bounds index')
-        atomic_json({'config': settings, 'method': method, 'seed': seed,
+        selection = {'config': settings, 'method': method, 'seed': seed,
                      'initial_indices': initial, 'queried_indices': queried,
                      'previous_labeled_count': prev_count,
                      'continued_from_pct': args.continue_from_pct,
-                     'labeled_indices': labeled}, selection_file)
+                     'labeled_indices': labeled}
+        if method in TAILOR_METHODS:
+            selection['tailor_state'] = args.tailor_record
+            validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
+        atomic_json(selection, selection_file)
+    if method in TAILOR_METHODS:
+        validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
+        write_tailor_artifacts(selection, out)
     if method == 'uherding_margin' and hasattr(args, 'uherding_diagnostics'):
         atomic_json(args.uherding_diagnostics, out/'acquisition_diagnostics.json')
+    if method in TYPICLUST_METHODS and hasattr(args, 'typiclust_diagnostics'):
+        atomic_json(args.typiclust_diagnostics, out/'acquisition_diagnostics.json')
     save_single_sample_list(out/'labeled_samples.csv', train, labeled)
     print(f'\n[single {method} seed={seed}] Target={args.single_pct}% '
           f'({target} labels); initial={start_count}, queried={len(queried)}', flush=True)

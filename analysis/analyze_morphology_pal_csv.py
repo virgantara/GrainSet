@@ -10,7 +10,7 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 
-METHODS=['random','entropy','least_confidence','margin','hybrid','uherding_margin']
+METHODS=['random','entropy','least_confidence','margin','hybrid','uherding_margin','typiclust_classifier','typiclust_morphology','tailor_div','tailor_random_meta']
 CLASSES=['NOR','F&S','SD','MY','AP','BN','UN','IM']
 METRICS=['val_top1','val_top2','val_macro_f1','val_balanced_accuracy','val_recall_im','val_impurity_mae_pp_soft','val_impurity_mae_pp_hard','val_normal_mae_pp_soft','val_normal_mae_pp_hard','val_clean_mape_soft','val_clean_mape_hard']
 PRIMARY=['val_top1','val_macro_f1','val_balanced_accuracy','val_recall_im','val_impurity_mae_pp_soft','val_impurity_mae_pp_hard']
@@ -163,6 +163,41 @@ def main():
                     with op(n) as f: d=json.load(f)
                     costs.append(dict(architecture=arch,label_pct=int(match[1]),seed=int(match[2]),**d))
     pd.DataFrame(costs).to_csv(out/'uherding_acquisition_cost.csv',index=False)
+    typi=valid[valid.method.isin(['typiclust_classifier','typiclust_morphology'])]
+    comparisons=[]
+    for other in ['margin','entropy','uherding_margin','typiclust_classifier']:
+        mm=typi.merge(valid[valid.method==other],on=['architecture','seed','label_pct'],suffixes=('','_ref'))
+        for r in mm.to_dict('records'):
+            if r['method']==other: continue
+            for metric in METRICS:
+                comparisons.append(dict(architecture=r['architecture'],method=r['method'],reference=other,seed=r['seed'],label_pct=r['label_pct'],metric=metric,value=r[metric],reference_value=r[metric+'_ref'],gain=direction(metric)*(r[metric]-r[metric+'_ref'])))
+    pd.DataFrame(comparisons,columns=['architecture','method','reference','seed','label_pct','metric','value','reference_value','gain']).to_csv(out/'typiclust_comparison.csv',index=False)
+    costs=[]
+    for path,arch in [(a.morphology,'morphology'),(a.baseline,'resnet50')]:
+        if not path: continue
+        with source(path) as (names,op):
+            for n in names:
+                match=re.search(r'(?:^|/)single_(\d+)pct/(typiclust_classifier|typiclust_morphology)/seed_(\d+)/acquisition_diagnostics\.json$',n)
+                if match:
+                    with op(n) as f: d=json.load(f)
+                    costs.append(dict(architecture=arch,method=match[2],label_pct=int(match[1]),seed=int(match[3]),**d))
+    pd.DataFrame(costs).to_csv(out/'typiclust_acquisition_cost.csv',index=False)
+    tailor_rows=[]; tailor_cost=[]; tailor_compare=[]
+    for k, selection in meta.items():
+        if k[1] not in {'tailor_div','tailor_random_meta'} or 'tailor_state' not in selection: continue
+        state=selection['tailor_state']; weights=state['class_weights']; counts=np.asarray(state['arm_class_counts'])
+        for i,arm in enumerate(state['arms']):
+            for c,cl in enumerate(CLASSES):
+                tailor_rows.append(dict(zip(KEY,k),arm=arm,class_name=cl,count=int(counts[i,c]),weight=weights[c],reward=counts[i,c]*weights[c],alpha_before=state['alpha_before'][i][c],alpha_after=state['alpha_after'][i][c]))
+        tailor_cost.append(dict(zip(KEY,k),reward_sum=state['reward_sum'],inference_seconds=state['inference_seconds'],total_acquisition_seconds=state['total_acquisition_seconds']))
+    for r in valid[valid.method.isin(['tailor_div','tailor_random_meta'])].to_dict('records'):
+        refs=valid[(valid.architecture==r['architecture'])&(valid.seed==r['seed'])&(valid.label_pct==r['label_pct'])&(~valid.method.eq(r['method']))]
+        for ref in refs.to_dict('records'):
+            for metric in PRIMARY:
+                tailor_compare.append(dict(architecture=r['architecture'],method=r['method'],seed=r['seed'],label_pct=r['label_pct'],reference=ref['method'],metric=metric,value=r[metric],reference_value=ref[metric],gain=direction(metric)*(r[metric]-ref[metric])))
+    pd.DataFrame(tailor_rows,columns=KEY+['arm','class_name','count','weight','reward','alpha_before','alpha_after']).to_csv(out/'tailor_arm_distribution.csv',index=False)
+    pd.DataFrame(tailor_cost,columns=KEY+['reward_sum','inference_seconds','total_acquisition_seconds']).to_csv(out/'tailor_acquisition_cost.csv',index=False)
+    pd.DataFrame(tailor_compare,columns=KEY+['reference','metric','value','reference_value','gain']).to_csv(out/'tailor_comparison.csv',index=False)
     (out/'notes.txt').write_text('CSV-only analysis. Positive gains always favor morphology or non-random acquisition. No individual probabilities, calibration, epoch-level curves or statistical significance inferred. Observed sample nesting is not checkpoint lineage verification. Class names follow GrainSet label order. AULC uses trapezoids on complete requested grids only; warm-up excluded by default. Thresholds are first observed or sustained through requested grid, not guaranteed out-of-sample. Training time excludes acquisition and feature extraction unless logged in source.\n')
     if not a.no_plots: plot(valid,ga,au,out,a.dpi)
     print(f'Loaded {len(df)} runs; {len(valid)} valid runs on requested budgets; {len(pairs)} candidate pairs; {len(ga)//len(METRICS)} accepted pairs. Output: {out}')
@@ -173,7 +208,7 @@ def plot(df,ga,au,out,dpi):
     folder=out/'figures'; folder.mkdir(exist_ok=True)
     def save(fig,name):
         fig.tight_layout(); fig.savefig(folder/(name+'.png'),dpi=dpi); fig.savefig(folder/(name+'.svg')); plt.close(fig)
-    colors={m:c for m,c in zip(METHODS,['#555555','#0072B2','#009E73','#D55E00','#CC79A7','#56B4E9'])}
+    colors={m:c for m,c in zip(METHODS,['#555555','#0072B2','#009E73','#D55E00','#CC79A7','#56B4E9','#882255','#999933','#007F73','#A35C00'])}
     for metric in PRIMARY:
         fig,ax=plt.subplots(figsize=(8,5))
         for (arch,method),g in df.groupby(['architecture','method']):
