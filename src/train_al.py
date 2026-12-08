@@ -25,8 +25,11 @@ from al.purity import bag_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
 TYPICLUST_METHODS = {"typiclust_classifier", "typiclust_morphology"}
-from al.tailor import METHODS as TAILOR_METHODS, ARMS as TAILOR_ARMS, VERSION as TAILOR_VERSION
-MODERN_METHODS = TYPICLUST_METHODS | {"uherding_margin"} | TAILOR_METHODS
+from al.tailor import METHODS as LOCAL_TAILOR_METHODS, ARMS as TAILOR_ARMS, VERSION as TAILOR_VERSION
+from al import tailor_upstream, upstream_geometry
+TAILOR_METHODS = LOCAL_TAILOR_METHODS | {tailor_upstream.METHOD}
+MODERN_METHODS = TYPICLUST_METHODS | {"uherding_margin"} | TAILOR_METHODS | upstream_geometry.METHODS
+RAW_MORPH_METHODS = {"typiclust_morphology", upstream_geometry.TM}
 
 
 def args_parser():
@@ -124,6 +127,15 @@ def args_parser():
     if TAILOR_METHODS.intersection(args.methods):
         if args.single_pct is None or args.continue_from_pct is None or args.replay_selection or args.single_pct <= args.single_initial_pct or not 0 < args.tailor_gamma <= 1:
             p.error("TAILOR requires progressive single-budget mode, no replay, gamma in (0,1]")
+    if upstream_geometry.METHODS.intersection(args.methods):
+        if args.single_pct is None or args.continue_from_pct is None or args.replay_selection or args.single_pct <= args.single_initial_pct:
+            p.error('Original selectors require progressive single-budget mode without replay')
+        if upstream_geometry.TM in args.methods and not args.morphology_cache:
+            p.error('Raw morphology requires the morphology cache')
+        if upstream_geometry.UH in args.methods and (args.device not in ('cuda','cuda:0','auto') or args.uherding_device != 'model'):
+            p.error('Original UHerding requires CUDA:0 and no CPU selector fallback')
+    if tailor_upstream.METHOD in args.methods and args.tailor_gamma != .9:
+        p.error("Original TAILOR uses a fixed discount of 0.9")
     return args
 
 
@@ -164,7 +176,14 @@ def config_key(args, data_root):
                                   threads=args.typiclust_threads,
                                   feature_space='raw_standardized_morphology' if 'typiclust_morphology' in args.methods else 'l2_classifier',
                                   backend='sklearn_cpu', n_init=3)
-    if TAILOR_METHODS.intersection(getattr(args, 'methods', [])):
+    for method in upstream_geometry.METHODS.intersection(getattr(args,'methods',[])):
+        key = 'uherding' if method == upstream_geometry.UH else 'typiclust'
+        fields[key] = upstream_geometry.provenance(method)
+        if key == 'uherding': fields[key].update(radius=args.uherding_radius,temperature=args.uherding_temperature,device='cuda:0',kernel='rbf',permute=True)
+        else: fields[key].update(max_clusters=500,backend='original_faiss_gpu')
+    if tailor_upstream.METHOD in getattr(args, 'methods', []):
+        fields['tailor'] = tailor_upstream.provenance()
+    elif LOCAL_TAILOR_METHODS.intersection(getattr(args, 'methods', [])):
         fields['tailor'] = dict(version=TAILOR_VERSION, arms=list(TAILOR_ARMS), gamma=args.tailor_gamma)
     if args.morphology_cache:
         fields['morphology'] = {'architecture': 'resnet50_morph30_mlp64',
@@ -198,6 +217,31 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
     pool = complement(len(manifest), labeled)
     if method == 'random':
         return select_indices('random', pool, n_required, None, None, seed+10007*round_i)
+    if method in upstream_geometry.METHODS:
+        if method == upstream_geometry.TM:
+            if manifest.morphology is None: raise ValueError('Missing morphology descriptors')
+            z=manifest.morphology; logits=None
+        else:
+            # Keep original, unrounded logits for upstream UHerding temperature/softmax.
+            from al.engine import move_inputs, forward_model
+            ids=np.arange(len(manifest),dtype=np.int64)
+            ds=UnlabeledDataset(manifest.paths,ids,eval_tf,manifest.morphology)
+            loader=make_loader(ds,args.pool_batch_size,args.workers,device=device)
+            model.eval(); seen=[]; all_z=[]; all_logits=[]
+            with torch.no_grad():
+                for images,idx in loader:
+                    with torch.autocast(device_type='cuda',enabled=str(device).startswith('cuda')):
+                        lg,ft=forward_model(model,move_inputs(images,device),True)
+                    seen.extend(idx.tolist()); all_z.append(ft.float().cpu().numpy()); all_logits.append(lg.float().cpu().numpy())
+            if not np.array_equal(seen,ids): raise AssertionError('Upstream feature row order mismatch')
+            z=np.concatenate(all_z); logits=np.concatenate(all_logits)
+            if str(device).startswith('cuda'): torch.cuda.synchronize(device); torch.cuda.empty_cache()
+        inference_seconds=time.perf_counter()-acquisition_start
+        selected, diagnostics=upstream_geometry.query(method,z,logits,labeled,pool,n_required,seed+10007*args.single_pct,
+                                                      args.uherding_radius,args.uherding_temperature)
+        diagnostics.update(inference_seconds=inference_seconds,total_acquisition_seconds=time.perf_counter()-acquisition_start)
+        args.upstream_geometry_diagnostics=diagnostics
+        return selected
     if method in TYPICLUST_METHODS:
         from al.typiclust import query
         labeled_ids = np.asarray(labeled, dtype=np.int64)
@@ -225,6 +269,28 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
         args.typiclust_diagnostics = diagnostics
         print(f'[TypiClust] selected {len(selected)} samples in {diagnostics["total_acquisition_seconds"]:.2f}s', flush=True)
         return pool[selected]
+    if method == tailor_upstream.METHOD:
+        # Original TAILOR takes train-wide probabilities, features and oracle labels.
+        # No validation/test rows are included. The original GALAXY subprocedure
+        # reveals previously selected labels sequentially within a query batch.
+        ids = np.arange(len(manifest), dtype=np.int64)
+        ds = UnlabeledDataset(manifest.paths, ids, eval_tf, manifest.morphology)
+        loader = make_loader(ds, args.pool_batch_size, args.workers, device=device)
+        observed, hidden, probabilities, embeddings = inference(model, loader, device, want_features=True)
+        if len(hidden) or not np.array_equal(observed, ids):
+            raise AssertionError('Upstream TAILOR inference order/label isolation failed')
+        if str(device).startswith('cuda'): torch.cuda.synchronize(device)
+        inference_seconds = time.perf_counter()-acquisition_start
+        selected, arms, weights, stats_after, counts, source = tailor_upstream.query(
+            probabilities, embeddings, manifest.labels, labeled, args.tailor_alpha,
+            n_required, seed=seed+10007*args.single_pct)
+        args.tailor_record = dict(version=tailor_upstream.VERSION, arms=list(tailor_upstream.ARMS),
+            gamma=.9, provenance=source, queried_indices=selected.tolist(), arm_indices=arms.tolist(),
+            class_weights=weights.tolist(), stats_before=args.tailor_alpha.tolist(), stats_after=stats_after.tolist(),
+            arm_class_counts=counts.tolist(), reward_sum=float(weights[manifest.labels[selected]].sum()),
+            inference_seconds=inference_seconds, total_acquisition_seconds=time.perf_counter()-acquisition_start)
+        print('[UPSTREAM TAILOR]', dict(zip(tailor_upstream.ARMS, counts.sum(1).tolist())), flush=True)
+        return selected
     unlabeled = UnlabeledDataset(manifest.paths, pool, eval_tf, manifest.morphology)
     loader = make_loader(unlabeled, args.pool_batch_size, args.workers, device=device)
     observed, labels, probabilities, embeddings = inference(
@@ -390,6 +456,9 @@ def run_single_warmup(seed, train, val, args, device, train_tf, eval_tf,
 
 def tailor_parent_state(output_root, method, seed, args, train, initial):
     from al.tailor import initial_state, validate_record
+    upstream = method == tailor_upstream.METHOD
+    if upstream:
+        initial_state, validate_record = tailor_upstream.initial_state, tailor_upstream.validate_record
     alpha = initial_state()
     previous = list(initial)
     parent = args.continue_from_pct
@@ -416,7 +485,7 @@ def tailor_parent_state(output_root, method, seed, args, train, initial):
         if selection['labeled_indices'] != previous + queried or len(set(previous+queried)) != len(previous+queried):
             raise ValueError('TAILOR parent selection mismatch')
         if any(not 0 <= i < len(train) for i in queried): raise ValueError('TAILOR index out of range')
-        weights = 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
+        weights = tailor_upstream.class_weights(train.labels[previous]) if upstream else 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
         alpha = validate_record(selection['tailor_state'], queried, alpha, train.labels[queried], weights, args.tailor_gamma)
         previous += queried
     return alpha, previous
@@ -424,11 +493,13 @@ def tailor_parent_state(output_root, method, seed, args, train, initial):
 
 def validate_tailor_selection(selection, previous, alpha, train, args):
     from al.tailor import validate_record
+    upstream = selection['method'] == tailor_upstream.METHOD
+    if upstream: validate_record = tailor_upstream.validate_record
     queried = selection['queried_indices']
     if selection['labeled_indices'] != previous + queried or len(set(previous+queried)) != len(previous+queried):
         raise ValueError('TAILOR selection mismatch')
     if any(not 0 <= i < len(train) for i in queried): raise ValueError('TAILOR index out of range')
-    weights = 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
+    weights = tailor_upstream.class_weights(train.labels[previous]) if upstream else 1.0/(8*np.maximum(np.bincount(train.labels[previous],minlength=8),1))
     validate_record(selection['tailor_state'], queried, alpha, train.labels[queried], weights, args.tailor_gamma)
 
 
@@ -437,6 +508,15 @@ def write_tailor_artifacts(selection, out):
     atomic_json(record, out/'tailor_state.json')
     # State is canonical in selection.json; exports can be regenerated on resume.
     atomic_json({k:v for k,v in record.items() if k not in {'queried_indices','arm_indices'}}, out/'acquisition_diagnostics.json')
+    # For upstream multiclass, log positive and negative counts separately.
+    if record.get('version') == tailor_upstream.VERSION:
+        csv_write(out/'tailor_arm_history.csv', [dict(arm=arm, acquired=sum(record['arm_class_counts'][i]),
+            reward=sum(n*w for n,w in zip(record['arm_class_counts'][i],record['class_weights'])),
+            **{f'class_{c}_count':n for c,n in enumerate(record['arm_class_counts'][i])},
+            **{f'positive_stats_after_{c}':v for c,v in enumerate(record['stats_after'][0][i])},
+            **{f'negative_stats_after_{c}':v for c,v in enumerate(record['stats_after'][1][i])})
+            for i,arm in enumerate(record['arms'])])
+        return
     csv_write(out/'tailor_arm_history.csv', [dict(arm=arm, acquired=sum(record['arm_class_counts'][i]),
         reward=sum(n*w for n,w in zip(record['arm_class_counts'][i],record['class_weights'])),
         **{f'class_{c}_count':n for c,n in enumerate(record['arm_class_counts'][i])},
@@ -527,6 +607,12 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 raise ValueError('TAILOR completed selection metadata mismatch')
             validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
             write_tailor_artifacts(selection, out)
+        if method in upstream_geometry.METHODS:
+            selection=json.loads(selection_file.read_text())
+            diagnostics=selection['upstream_acquisition']
+            if selection.get('config')!=settings or selection.get('method')!=method or diagnostics.get('provenance')!=upstream_geometry.provenance(method):
+                raise ValueError('Completed upstream selection metadata mismatch')
+            atomic_json(diagnostics,out/'acquisition_diagnostics.json')
         print(f'[single {method} seed={seed}] {args.single_pct}% already completed; skipping')
         return
 
@@ -575,7 +661,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             prev_result = prev_dir/'result.json'
             prev_checkpoint = prev_dir/'best.pt'
             # Random acquisition needs the previous selected pool, not model weights.
-            required = (prev_selection, prev_result) if method in {'random','typiclust_morphology'} else (prev_selection, prev_result, prev_checkpoint)
+            required = (prev_selection, prev_result) if method in ({'random'} | RAW_MORPH_METHODS) else (prev_selection, prev_result, prev_checkpoint)
             missing = [str(f) for f in required if not f.is_file()]
             if missing:
                 raise FileNotFoundError(
@@ -603,7 +689,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 raise ValueError('TAILOR parent IDs differ from validated chain')
             prev_count = len(previous)
             needed = target-prev_count
-            if method in {'random','typiclust_morphology'}:
+            if method in ({'random'} | RAW_MORPH_METHODS):
                 queried = acquire(None, train, previous, needed, method, args,
                                   eval_tf, device, seed, round_i=(1 if reference is not None and reference.get('continued_from_pct') is None else args.single_pct)).tolist()
             else:
@@ -646,6 +732,8 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                      'previous_labeled_count': prev_count,
                      'continued_from_pct': args.continue_from_pct,
                      'labeled_indices': labeled}
+        if method in upstream_geometry.METHODS:
+            selection['upstream_acquisition'] = args.upstream_geometry_diagnostics
         if method in TAILOR_METHODS:
             selection['tailor_state'] = args.tailor_record
             validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
@@ -655,6 +743,11 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         write_tailor_artifacts(selection, out)
     if method == 'uherding_margin' and hasattr(args, 'uherding_diagnostics'):
         atomic_json(args.uherding_diagnostics, out/'acquisition_diagnostics.json')
+    if method in upstream_geometry.METHODS:
+        diagnostics=selection['upstream_acquisition']
+        if diagnostics.get('provenance') != upstream_geometry.provenance(method):
+            raise ValueError('Upstream acquisition provenance mismatch')
+        atomic_json(diagnostics,out/'acquisition_diagnostics.json')
     if method in TYPICLUST_METHODS and hasattr(args, 'typiclust_diagnostics'):
         atomic_json(args.typiclust_diagnostics, out/'acquisition_diagnostics.json')
     save_single_sample_list(out/'labeled_samples.csv', train, labeled)

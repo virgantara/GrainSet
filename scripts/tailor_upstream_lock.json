@@ -1,0 +1,26 @@
+{
+  "repository": "https://github.com/jifanz/TAILOR",
+  "recorded_commit": "8a23e1407ea077cb4b4049ab0146d7ae15c370c0",
+  "sha256": {
+    "strategy/__init__.py": "486fa1dae5a75e9bd733d4d254a7f0f21bdf7fd2075c3a7bcd74124d6c9df2be",
+    "strategy/meta/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "strategy/meta/albl_meta.py": "2e876c53a000d00aa154d8f99fca13033f1ab5d32d8141c8fa53fca8bc608534",
+    "strategy/meta/badge_sub.py": "9af479213b5cc6b1d1bd9710b676476d1df34a2b854d51927093b52778bbeb41",
+    "strategy/meta/confidence_sub.py": "fc4d0c813d5a92dab07007526be41adaec601461f49793658ffb508b7958ef20",
+    "strategy/meta/emal_sub.py": "219ab487a1112e0d9ec2d45a418953516e5217c62cdc557b0329bebee53b491c",
+    "strategy/meta/galaxy_sub.py": "f6e678a3aa0b57827d2346f18b2054383868dc5ebb3b1b7ee73f0514c478d062",
+    "strategy/meta/meta_procedure.py": "67a2d9822ab079bad7ff395d75c0d8f849a1b937f6047ff997ab6cc352f6224d",
+    "strategy/meta/min_dist_galaxy_sub.py": "d73050af4d02c79fb56525901455dd24de3ac2ab511efcfb2fefe5c50dc7c03d",
+    "strategy/meta/mlp_sub.py": "e5f755057e320623499629590d4ecb5e97c22f6cd19f8a350a989f908380cb89",
+    "strategy/meta/random_meta.py": "925f8872a32c6c70825187726eba88b446a94f2bd6e1799b686812efcd66d100",
+    "strategy/meta/similar_sub.py": "9764c68e77be756134e2ca84b2a857d9af642f47ba1ba0e5041b1496ecb2dfae",
+    "strategy/meta/sub_procedure.py": "c3066e5dbfa758d3a2de63679301b05342e556d25a47b69ded74150e2249ad56",
+    "strategy/meta/thompson_meta.py": "a9259209ae36beed2eada354fa00060782d4f8d3db8f827a8de3d67d8164c810",
+    "strategy/meta/uncertainty_sub.py": "f07c4569ff6503e8fbc81bff1b3dc04ad0b1523b125d156f6798bd5d022ecfce",
+    "strategy/meta/utils.py": "c24f109e70d7845066687621998c751bf5bbaf780872f9fd1bf70d5bea3429aa",
+    "strategy/meta/weaksup_sub.py": "9130c838161f7edf8a7218e98197fbae8c04f1c863be56ef645a50f05c080305",
+    "strategy/random.py": "6714b048466a74a0f84e872685c81b7fdcd091f05c5a24d60813a7c16d0f59cf",
+    "strategy/strategies.py": "5daed872f6bed7b6bcd9e7f2b6ff377c1b6880b98096cb051291d258b7c88f49",
+    "mp_launcher_multi_class.py": "a509552954589bcfe509575b4706e3bfb48cf0c60c722350f19d6ce009a04fd4"
+  }
+}

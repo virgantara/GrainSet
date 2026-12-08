@@ -15,7 +15,7 @@ def main():
     p.add_argument('--architecture',choices=['rgb','morphology'],required=True,help='Explicit guard against wrong output directory')
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--max-budget',type=int,choices=[5,10,20,30,40],default=40)
-    p.add_argument('--method',choices=['tailor_div','tailor_random_meta'],default='tailor_div')
+    p.add_argument('--method',choices=['tailor_upstream_div','tailor_div','tailor_random_meta'],default='tailor_upstream_div')
     p.add_argument('--gamma',type=float,default=0.9)
     p.add_argument('--device',default='cuda')
     p.add_argument('--morph-cache',default=os.environ.get('MORPH_CACHE'))
@@ -24,6 +24,15 @@ def main():
     a=p.parse_args()
     out=Path(a.output).expanduser().resolve()
     warm=out/'single_2pct'/'random'/f'seed_{a.seed}'
+    if a.method == 'tailor_upstream_div':
+        sys.path.insert(0,str(ROOT/'src'))
+        from al.tailor_upstream import provenance
+        print('Upstream provenance:',json.dumps(provenance()),flush=True)
+        if a.gamma != .9: p.error('Original TAILOR discount is fixed to 0.9')
+        if not a.dry_run:
+            import importlib.util
+            for dep in ('wandb','submodlib','scipy','sklearn','tqdm'):
+                if importlib.util.find_spec(dep) is None: p.error(f'Missing upstream dependency: {dep}; install original TAILOR requirements')
     if not 0 < a.gamma <= 1: p.error('gamma must be in (0,1]')
     files=['result.json','selection.json','labeled_samples.csv','best.pt']
     for filename in files:
@@ -55,6 +64,7 @@ def main():
         reference=Path(m['reference'])
         if not reference.exists(): p.error(f'Original baseline reference missing: {reference}')
         common+=['--morphology-cache',str(cache),'--baseline-reference',str(reference)]
+    if a.method != 'tailor_upstream_div': print('WARNING: legacy GrainSet adaptation; not author-code TAILOR',flush=True)
     print('Method:',a.method,flush=True)
     print('Architecture:', 'ResNet50 + morphology' if cfg.get('morphology') else 'ResNet50',flush=True)
     print('Warmup:',warm,flush=True)

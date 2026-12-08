@@ -10,7 +10,7 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 
-METHODS=['random','entropy','least_confidence','margin','hybrid','uherding_margin','typiclust_classifier','typiclust_morphology','tailor_div','tailor_random_meta']
+METHODS=['random','entropy','least_confidence','margin','hybrid','uherding_margin','typiclust_classifier','typiclust_morphology','tailor_div','tailor_random_meta','tailor_upstream_div','uherding_upstream_margin','typiclust_upstream_classifier','typiclust_upstream_morphology']
 CLASSES=['NOR','F&S','SD','MY','AP','BN','UN','IM']
 METRICS=['val_top1','val_top2','val_macro_f1','val_balanced_accuracy','val_recall_im','val_impurity_mae_pp_soft','val_impurity_mae_pp_hard','val_normal_mae_pp_soft','val_normal_mae_pp_hard','val_clean_mape_soft','val_clean_mape_hard']
 PRIMARY=['val_top1','val_macro_f1','val_balanced_accuracy','val_recall_im','val_impurity_mae_pp_soft','val_impurity_mae_pp_hard']
@@ -182,15 +182,30 @@ def main():
                     with op(n) as f: d=json.load(f)
                     costs.append(dict(architecture=arch,method=match[2],label_pct=int(match[1]),seed=int(match[3]),**d))
     pd.DataFrame(costs).to_csv(out/'typiclust_acquisition_cost.csv',index=False)
+    upstream_rows=[]
+    for path,arch in [(a.baseline,'resnet50'),(a.morphology,'morphology')]:
+        if not path: continue
+        with source(path) as (names,op):
+            for n in names:
+                match=re.search(r'(?:^|/)single_(\d+)pct/(uherding_upstream_margin|typiclust_upstream_classifier|typiclust_upstream_morphology)/seed_(\d+)/acquisition_diagnostics\.json$',n)
+                if match:
+                    with op(n) as f: d=json.load(f)
+                    prov=d.pop('provenance',{})
+                    d.pop('algorithm',None)
+                    upstream_rows.append(dict(architecture=arch,label_pct=int(match[1]),method=match[2],seed=int(match[3]),**d,recorded_commit=prov.get('recorded_commit'),source_lock_sha256=prov.get('source_lock_sha256')))
+    pd.DataFrame(upstream_rows).to_csv(out/'upstream_geometry_cost.csv',index=False)
     tailor_rows=[]; tailor_cost=[]; tailor_compare=[]
     for k, selection in meta.items():
-        if k[1] not in {'tailor_div','tailor_random_meta'} or 'tailor_state' not in selection: continue
+        if k[1] not in {'tailor_div','tailor_random_meta','tailor_upstream_div'} or 'tailor_state' not in selection: continue
         state=selection['tailor_state']; weights=state['class_weights']; counts=np.asarray(state['arm_class_counts'])
+        # Effective Dirichlet alpha in original code = positive statistics + 1.
+        before=np.asarray(state['stats_before'])[0]+1 if 'stats_before' in state else np.asarray(state['alpha_before'])
+        after=np.asarray(state['stats_after'])[0]+1 if 'stats_after' in state else np.asarray(state['alpha_after'])
         for i,arm in enumerate(state['arms']):
             for c,cl in enumerate(CLASSES):
-                tailor_rows.append(dict(zip(KEY,k),arm=arm,class_name=cl,count=int(counts[i,c]),weight=weights[c],reward=counts[i,c]*weights[c],alpha_before=state['alpha_before'][i][c],alpha_after=state['alpha_after'][i][c]))
+                tailor_rows.append(dict(zip(KEY,k),arm=arm,class_name=cl,count=int(counts[i,c]),weight=weights[c],reward=counts[i,c]*weights[c],alpha_before=before[i,c],alpha_after=after[i,c]))
         tailor_cost.append(dict(zip(KEY,k),reward_sum=state['reward_sum'],inference_seconds=state['inference_seconds'],total_acquisition_seconds=state['total_acquisition_seconds']))
-    for r in valid[valid.method.isin(['tailor_div','tailor_random_meta'])].to_dict('records'):
+    for r in valid[valid.method.isin(['tailor_div','tailor_random_meta','tailor_upstream_div'])].to_dict('records'):
         refs=valid[(valid.architecture==r['architecture'])&(valid.seed==r['seed'])&(valid.label_pct==r['label_pct'])&(~valid.method.eq(r['method']))]
         for ref in refs.to_dict('records'):
             for metric in PRIMARY:
@@ -208,7 +223,7 @@ def plot(df,ga,au,out,dpi):
     folder=out/'figures'; folder.mkdir(exist_ok=True)
     def save(fig,name):
         fig.tight_layout(); fig.savefig(folder/(name+'.png'),dpi=dpi); fig.savefig(folder/(name+'.svg')); plt.close(fig)
-    colors={m:c for m,c in zip(METHODS,['#555555','#0072B2','#009E73','#D55E00','#CC79A7','#56B4E9','#882255','#999933','#007F73','#A35C00'])}
+    colors={m:c for m,c in zip(METHODS,['#555555','#0072B2','#009E73','#D55E00','#CC79A7','#56B4E9','#882255','#999933','#007F73','#A35C00','#005A8C','#B22222','#6A3D9A','#507D2A'])}
     for metric in PRIMARY:
         fig,ax=plt.subplots(figsize=(8,5))
         for (arch,method),g in df.groupby(['architecture','method']):
