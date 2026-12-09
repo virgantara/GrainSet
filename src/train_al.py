@@ -26,9 +26,9 @@ from al.purity import bag_metrics
 ROOT = Path(__file__).resolve().parents[1]
 TYPICLUST_METHODS = {"typiclust_classifier", "typiclust_morphology"}
 from al.tailor import METHODS as LOCAL_TAILOR_METHODS, ARMS as TAILOR_ARMS, VERSION as TAILOR_VERSION
-from al import tailor_upstream, upstream_geometry
+from al import tailor_upstream, upstream_geometry, oo4al_upstream
 TAILOR_METHODS = LOCAL_TAILOR_METHODS | {tailor_upstream.METHOD}
-MODERN_METHODS = TYPICLUST_METHODS | {"uherding_margin"} | TAILOR_METHODS | upstream_geometry.METHODS
+MODERN_METHODS = TYPICLUST_METHODS | {"uherding_margin"} | TAILOR_METHODS | upstream_geometry.METHODS | {oo4al_upstream.METHOD}
 RAW_MORPH_METHODS = {"typiclust_morphology", upstream_geometry.TM}
 
 
@@ -134,6 +134,9 @@ def args_parser():
             p.error('Raw morphology requires the morphology cache')
         if upstream_geometry.UH in args.methods and (args.device not in ('cuda','cuda:0','auto') or args.uherding_device != 'model'):
             p.error('Original UHerding requires CUDA:0 and no CPU selector fallback')
+    if oo4al_upstream.METHOD in args.methods:
+        if (args.single_pct not in (5,10,20,30,40) or args.single_initial_pct != 2 or args.continue_from_pct != {5:2,10:5,20:10,30:20,40:30}.get(args.single_pct) or args.replay_selection or args.device not in ('cuda','cuda:0','auto')):
+            p.error('OO4AL requires CUDA:0, progressive 2->5->10->20->30->40, no replay')
     if tailor_upstream.METHOD in args.methods and args.tailor_gamma != .9:
         p.error("Original TAILOR uses a fixed discount of 0.9")
     return args
@@ -181,6 +184,8 @@ def config_key(args, data_root):
         fields[key] = upstream_geometry.provenance(method)
         if key == 'uherding': fields[key].update(radius=args.uherding_radius,temperature=args.uherding_temperature,device='cuda:0',kernel='rbf',permute=True)
         else: fields[key].update(max_clusters=500,backend='original_faiss_gpu')
+    if oo4al_upstream.METHOD in getattr(args, 'methods', []):
+        fields['oo4al'] = oo4al_upstream.provenance()
     if tailor_upstream.METHOD in getattr(args, 'methods', []):
         fields['tailor'] = tailor_upstream.provenance()
     elif LOCAL_TAILOR_METHODS.intersection(getattr(args, 'methods', [])):
@@ -217,6 +222,24 @@ def acquire(model, manifest, labeled, n_required, method, args, eval_tf, device,
     pool = complement(len(manifest), labeled)
     if method == 'random':
         return select_indices('random', pool, n_required, None, None, seed+10007*round_i)
+    if method == oo4al_upstream.METHOD:
+        from al.engine import move_inputs, forward_model
+        ds = UnlabeledDataset(manifest.paths, pool, eval_tf, manifest.morphology)
+        loader = make_loader(ds, args.pool_batch_size, args.workers, device=device)
+        model.eval(); seen=[]; logits=[]
+        with torch.no_grad():
+            for images, idx in loader:
+                with torch.autocast(device_type='cuda', enabled=str(device).startswith('cuda')):
+                    lg, _ = forward_model(model, move_inputs(images, device), False)
+                seen.extend(idx.tolist()); logits.append(lg.float().cpu().numpy())
+        if not np.array_equal(seen, pool): raise AssertionError('OO4AL pool order mismatch')
+        if str(device).startswith('cuda'): torch.cuda.synchronize(device); torch.cuda.empty_cache()
+        inference_seconds = time.perf_counter()-acquisition_start
+        selected, diagnostics = oo4al_upstream.query(np.concatenate(logits), pool, n_required,
+                                                    seed+10007*args.single_pct, args.pool_batch_size)
+        diagnostics.update(inference_seconds=inference_seconds, total_acquisition_seconds=time.perf_counter()-acquisition_start)
+        args.oo4al_diagnostics = diagnostics
+        return selected
     if method in upstream_geometry.METHODS:
         if method == upstream_geometry.TM:
             if manifest.morphology is None: raise ValueError('Missing morphology descriptors')
@@ -553,7 +576,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         try:
             # Margin reference supplies protocol/initial-ID validation for modern AL.
             reference_method = 'margin' if method in MODERN_METHODS else method
-            reference_settings = {k:v for k,v in settings.items() if k not in {'uherding','typiclust','tailor'}}
+            reference_settings = {k:v for k,v in settings.items() if k not in {'uherding','typiclust','tailor','oo4al'}}
             reference = ref.stage(args.single_pct, reference_method, seed, train, args.data_root, reference_settings)
         finally:
             ref.close()
@@ -607,6 +630,11 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                 raise ValueError('TAILOR completed selection metadata mismatch')
             validate_tailor_selection(selection, tailor_previous, args.tailor_alpha, train, args)
             write_tailor_artifacts(selection, out)
+        if method == oo4al_upstream.METHOD:
+            selection=json.loads(selection_file.read_text())
+            if selection.get('config') != settings: raise ValueError('OO4AL completed config mismatch')
+            diagnostics=oo4al_upstream.validate_selection(selection,output_root,len(train),initial,seed,args.continue_from_pct,args.single_pct)
+            atomic_json(diagnostics,out/'acquisition_diagnostics.json')
         if method in upstream_geometry.METHODS:
             selection=json.loads(selection_file.read_text())
             diagnostics=selection['upstream_acquisition']
@@ -676,7 +704,7 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
             prev_cfg = result.get('config', {})
             current_cfg = config_key(args, args.data_root)
             if any(prev_cfg.get(k) != v for k, v in current_cfg.items()
-                   if not (method in MODERN_METHODS and old_pct == args.single_initial_pct and k in {'uherding','typiclust','tailor'})):
+                   if not (method in MODERN_METHODS and old_pct == args.single_initial_pct and k in {'uherding','typiclust','tailor','oo4al'})):
                 raise RuntimeError('Training hyperparameters differ from previous percentage. '
                                    'Use the same parameters and output directory.')
             previous = [int(i) for i in sel['labeled_indices']]
@@ -732,6 +760,9 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
                      'previous_labeled_count': prev_count,
                      'continued_from_pct': args.continue_from_pct,
                      'labeled_indices': labeled}
+        if method == oo4al_upstream.METHOD:
+            selection['upstream_acquisition'] = args.oo4al_diagnostics
+            oo4al_upstream.validate_selection(selection,output_root,len(train),initial,seed,args.continue_from_pct,args.single_pct)
         if method in upstream_geometry.METHODS:
             selection['upstream_acquisition'] = args.upstream_geometry_diagnostics
         if method in TAILOR_METHODS:
@@ -743,6 +774,9 @@ def run_single(method, seed, train, val, test, args, device, train_tf, eval_tf, 
         write_tailor_artifacts(selection, out)
     if method == 'uherding_margin' and hasattr(args, 'uherding_diagnostics'):
         atomic_json(args.uherding_diagnostics, out/'acquisition_diagnostics.json')
+    if method == oo4al_upstream.METHOD:
+        diagnostics=oo4al_upstream.validate_selection(selection,output_root,len(train),initial,seed,args.continue_from_pct,args.single_pct)
+        atomic_json(diagnostics,out/'acquisition_diagnostics.json')
     if method in upstream_geometry.METHODS:
         diagnostics=selection['upstream_acquisition']
         if diagnostics.get('provenance') != upstream_geometry.provenance(method):

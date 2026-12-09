@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-METHODS = ("random", "least_confidence", "entropy", "margin", "hybrid", "uherding_margin", "typiclust_classifier", "typiclust_morphology", "tailor_div", "tailor_random_meta", "tailor_upstream_div", "uherding_upstream_margin", "typiclust_upstream_classifier", "typiclust_upstream_morphology")
+METHODS = ("random", "least_confidence", "entropy", "margin", "hybrid", "uherding_margin", "typiclust_classifier", "typiclust_morphology", "tailor_div", "tailor_random_meta", "tailor_upstream_div", "uherding_upstream_margin", "typiclust_upstream_classifier", "typiclust_upstream_morphology", "oo4al_upstream_rankedms")
 
 
 def scores(prob: np.ndarray, method: str) -> np.ndarray:

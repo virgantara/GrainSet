@@ -4,13 +4,13 @@ import argparse,json,os,sys,subprocess,shlex,hashlib,importlib.util
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
-from al import tailor_upstream,upstream_geometry
+from al import tailor_upstream,upstream_geometry,oo4al_upstream
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',required=True)
     p.add_argument('--architecture',choices=['rgb','morphology'],required=True)
-    p.add_argument('--method',required=True,choices=sorted(upstream_geometry.METHODS|{tailor_upstream.METHOD}))
+    p.add_argument('--method',required=True,choices=sorted(upstream_geometry.METHODS|{tailor_upstream.METHOD,oo4al_upstream.METHOD}))
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--max-budget',type=int,choices=[5,10,20,30,40],default=40)
     p.add_argument('--device',default='cuda')
@@ -21,11 +21,18 @@ def main():
     p.add_argument('--dry-run',action='store_true')
     a=p.parse_args(); out=Path(a.output).expanduser().resolve()
     warm=out/'single_2pct'/'random'/f'seed_{a.seed}'
-    source=tailor_upstream.provenance() if a.method==tailor_upstream.METHOD else upstream_geometry.provenance(a.method)
+    if a.method==oo4al_upstream.METHOD:
+        source=oo4al_upstream.provenance()
+        if a.device not in ('cuda','cuda:0'): p.error('Original OO4AL RMS requires CUDA:0')
+    else:
+        source=tailor_upstream.provenance() if a.method==tailor_upstream.METHOD else upstream_geometry.provenance(a.method)
     if a.method==upstream_geometry.TM and a.architecture!='morphology': p.error('Raw morphology requires morphology architecture/cache')
     if a.method==upstream_geometry.UH and a.device not in ('cuda','cuda:0'): p.error('Original UHerding is CUDA:0 only')
     if not a.dry_run:
-        if a.method==tailor_upstream.METHOD:
+        if a.method==oo4al_upstream.METHOD:
+            try: oo4al_upstream.preflight()
+            except (RuntimeError, OSError, subprocess.CalledProcessError) as exc: p.error(f'OO4AL preflight failed: {exc}')
+        elif a.method==tailor_upstream.METHOD:
             for dep in ('wandb','submodlib','scipy','sklearn','tqdm'):
                 if importlib.util.find_spec(dep) is None: p.error(f'Missing upstream dependency: {dep}')
         else:
