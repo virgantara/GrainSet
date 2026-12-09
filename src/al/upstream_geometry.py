@@ -14,6 +14,45 @@ TM='typiclust_upstream_morphology'
 METHODS={UH,TC,TM}
 
 
+
+def worker_runtime(method):
+    """Use the same interpreter and environment for preflight and acquisition."""
+    if method not in METHODS:
+        raise ValueError(method)
+    env = os.environ.copy()
+    env['PYTHONUNBUFFERED'] = '1'
+    for k in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+        env.setdefault(k, '4')
+    python = sys.executable
+    if method in (TC, TM):
+        configured = env.get('TYPICLUST_PYTHON')
+        if configured:
+            # Do not resolve symlinks: venv/bin/python must retain its venv path.
+            python = os.path.abspath(os.path.expanduser(configured))
+            if not os.path.isfile(python) or not os.access(python, os.X_OK):
+                raise RuntimeError(f'TypiClust interpreter not executable: {python}')
+            env.pop('PYTHONPATH', None)
+            env.pop('PYTHONHOME', None)
+            env['PYTHONNOUSERSITE'] = '1'
+    return python, env
+
+
+def check_typiclust_runtime(method):
+    if method not in (TC, TM):
+        raise ValueError(method)
+    python, env = worker_runtime(method)
+    print(f'[UPSTREAM TypiClust] Preflight Python: {python}', flush=True)
+    code = """import sys
+import numpy as np
+import faiss
+print('Python:', sys.executable, 'NumPy:', np.__version__, 'FAISS:', faiss.__version__, flush=True)
+if not hasattr(faiss, 'index_cpu_to_all_gpus') or faiss.get_num_gpus() < 1:
+    raise RuntimeError('Original TypiClust requires GPU-enabled FAISS')
+print('[PASS] FAISS GPU available:', faiss.get_num_gpus(), flush=True)
+"""
+    subprocess.run([python, '-c', code], check=True, env=env, cwd=ROOT)
+
+
 def provenance(method):
     if method not in METHODS: raise ValueError(method)
     name='uherding' if method==UH else 'TypiClust'
@@ -47,9 +86,9 @@ def query(method, features, logits, labeled, pool, count, seed, radius=0., tempe
     with tempfile.TemporaryDirectory(prefix='pal-upstream-') as tmp:
         p=Path(tmp); np.save(p/'features.npy',z)
         np.savez(p/'input.npz',logits=logits,labeled=l,pool=u,count=count,seed=seed,radius=radius,temperature=temperature)
-        env=os.environ.copy(); env['PYTHONUNBUFFERED']='1'
-        for k in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'): env.setdefault(k,'4')
-        subprocess.run([sys.executable,str(ROOT/'scripts'/'geometry_upstream_worker.py'),method,str(p)],check=True,env=env,cwd=ROOT/'external'/source['repository']/'deep-al')
+        worker_python, env = worker_runtime(method)
+        print(f'[UPSTREAM {source["repository"]}] Worker Python: {worker_python}', flush=True)
+        subprocess.run([worker_python,str(ROOT/'scripts'/'geometry_upstream_worker.py'),method,str(p)],check=True,env=env,cwd=ROOT/'external'/source['repository']/'deep-al')
         with np.load(p/'output.npz',allow_pickle=False) as f:
             selected=f['selected']; remaining=f['remaining']; delta=float(f['radius'])
     if (selected.shape!=(count,) or len(np.unique(selected))!=count or not np.isin(selected,u).all()

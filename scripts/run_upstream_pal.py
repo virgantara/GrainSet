@@ -30,9 +30,10 @@ def main():
                 if importlib.util.find_spec(dep) is None: p.error(f'Missing upstream dependency: {dep}')
         else:
             if a.method!=upstream_geometry.UH:
-                try: import faiss
-                except ImportError: p.error('Install GPU-enabled FAISS for original TypiClust')
-                if not hasattr(faiss,'index_cpu_to_all_gpus') or faiss.get_num_gpus()<1: p.error('Original TypiClust requires GPU-enabled FAISS')
+                try:
+                    upstream_geometry.check_typiclust_runtime(a.method)
+                except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                    p.error(f'TypiClust GPU preflight failed: {exc}. Check TYPICLUST_PYTHON and its FAISS/NumPy environment.')
             else:
                 import torch
                 if not torch.cuda.is_available(): p.error('CUDA unavailable')
