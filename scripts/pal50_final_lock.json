@@ -1,0 +1,105 @@
+{
+  "protocol": {
+    "backend": "timm",
+    "pretrained": true,
+    "epochs": 50,
+    "patience": 10,
+    "batch_size": 32,
+    "pool_batch_size": 128,
+    "lr": 0.0002,
+    "weight_decay": 0.0001,
+    "image_size": 224,
+    "candidate_multiplier": 3,
+    "deterministic": false,
+    "start_pct": 2,
+    "max_pct": 50,
+    "step_pct": 2,
+    "bag_repetitions": 30,
+    "bag_sizes": [
+      100,
+      200,
+      500
+    ],
+    "bag_rates": [
+      0.01,
+      0.02,
+      0.05,
+      0.1
+    ],
+    "single_initial_pct": 2,
+    "single_eval_test": false
+  },
+  "params": {
+    "rho": 0.25,
+    "dimension": 32,
+    "ridge": 1.0,
+    "block": 64,
+    "rates": [
+      0.01,
+      0.02,
+      0.05,
+      0.1
+    ],
+    "sizes": [
+      100,
+      200,
+      500
+    ],
+    "repetitions": 4,
+    "feature_clip": 10.0,
+    "projection_seed": 48032
+  },
+  "files": {
+    "src/train_al.py": "df0c8b378e4c5d5cc52d083e8d13d733a5727420aa108189eb968ae11074992e",
+    "src/al/engine.py": "6be2b1de2025e543c224c33a7f4aaf1169b4549bd9c7c6459dc8cea238959559",
+    "src/al/data.py": "bfc0f4ee3ca545471fc9e14a8021521544ff6212f06d4a7738906391e07593e9",
+    "src/al/purity.py": "d48d4ccd3c2496daecf0c064a7efd383d06c0fbf36107cb45efbb552ccf446b6",
+    "src/morphology/model.py": "9cb2ee43b6165d308495e9cdea6b700411f61720b9575f57da966b1e0260b928",
+    "scripts/run_pal46.py": "907777f8bb1632bfd57cc01ecf41db524943342a195a7b2cf8f2f743d5f7471b",
+    "scripts/run_pal46_cr.py": "d1e8f460e0e6198568e444ccc8dd6764a0426a7359830895b4e9fea6b166e244",
+    "scripts/run_pal47.py": "1784ce0317e8f0fe85b8c3daf10678760531de2035dcd499a6307e8f965e04f6",
+    "scripts/run_pal48a.py": "74ba7df599933930c6c0a9a7da4b688211397469c6f49c68acfe88d71d2ed6bb",
+    "src/al/acquisition.py": "4985903a475c8af17f4e049fdb100f31c5b6ae398bdecc13c1e90ae1bc66cd14",
+    "src/al/oo4al_upstream.py": "a7f582b8f6abc33f7898c96f215a83109034f10371d64ddc969aed6416b6c929",
+    "scripts/oo4al_upstream_worker.py": "ce4a5176bebbf98544c317eb448cf0078b14f5c65bcd2e28489935503be95dfd",
+    "src/morphology/cache.py": "42c37468faa0761d4c2d19222fca133a5df248cf41c06dda1fe2e4a30dc116ca",
+    "scripts/run_pal48b.py": "87cd48e22e8e5973e4af4cca97344744ffefdda1f9b5f555ce624350d7919c3b",
+    "src/al/upstream_geometry.py": "cab49e9d3672dc1c84f56c62d5109cc8baf6da6ceff54d9ec04d319a39dd0e12",
+    "src/al/tailor_upstream.py": "98865bc3c83a94998c2d4f0108fbce7861b52de6e9bd9817c1cf82cf9496679e",
+    "scripts/geometry_upstream_worker.py": "589d065a69a0c82e6243da509886a63414064c4061dd34280ebbe97abb23ecbf",
+    "scripts/tailor_upstream_worker.py": "7c146055a807736d4462adefc9426c08e58a0cae584a35baf338c685eb3c0427",
+    "scripts/geometry_upstream_lock.json": "44412113be5850b937968194813324df9f53b89550b3a085225405ed7d71aaf6",
+    "scripts/tailor_upstream_lock.json": "e58d19e36eb2dfc5cba50751497be0b67770d00da8b91fa0abf300ecc46b2f89",
+    "scripts/oo4al_upstream_lock.json": "f4ab3b40be8c3bfdaf1beb4dc9acbeca4c41e012f3da97f7b0c6da44361f0df9"
+  },
+  "manifests_sha256": {
+    "train": "cf51b3b6bf290d18d8b8fe9318b1463968b6b341d5cf8be0af25fde9ee0529ce",
+    "val": "3de50ab9dd1788ab88a7b153a19fa2bdefc508ab74575f2011af09152bb569eb",
+    "test": "579b8a6a07bfa027d3d36d7abc25aa06ed2ab15044004f67da5679b750712287"
+  },
+  "cache_sha256": "910320d916d24c84842cc539379f1e9df333d179bb205436c22e2fe864ce3dac",
+  "reference_runtime": {
+    "python": "3.9.23",
+    "torch": "2.6.0+cu124",
+    "cuda": "12.4",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "numpy": "2.0.2"
+  },
+  "sklearn_version": "1.6.1",
+  "data_root": "/home/deep/OddyProjects/GrainSet/datasets/rice",
+  "seeds": [
+    45,
+    46,
+    47,
+    48,
+    49
+  ],
+  "budgets": [
+    5,
+    10,
+    20,
+    30,
+    40
+  ],
+  "development_reference": "PAL48B Full-Fisher and Lite-Fisher, rho=0.25; no adaptive tuning"
+}
