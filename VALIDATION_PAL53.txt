@@ -1,0 +1,14 @@
+test_gradient (test_pal53_offline.TestPAL53.test_gradient) ... ok
+test_mock_author_function_ast (test_pal53_offline.TestPAL53.test_mock_author_function_ast) ... ok
+test_nonfinite (test_pal53_offline.TestPAL53.test_nonfinite) ... ok
+test_query_contract (test_pal53_offline.TestPAL53.test_query_contract) ... ok
+test_remote (test_pal53_offline.TestPAL53.test_remote) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.866s
+
+OK
+
+PASS: python compilation; Bash syntax.
+PASS: synthetic report compatibility; original primary family size 4.
+NOT RUN: live GitHub source clone, GPU/GrainSet training, W&B authentication.
