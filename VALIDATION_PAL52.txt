@@ -1,0 +1,18 @@
+PAL52 OFFLINE VALIDATION — 2026-12-19
+PASS Python 3.9 syntax collect_pal52.py
+PASS Python 3.9 syntax evaluate_pal52.py
+PASS Python 3.9 syntax pal52_protocol.py
+PASS Python 3.9 syntax pal52_wandb.py
+PASS Python 3.9 syntax report_pal52.py
+PASS Python 3.9 syntax run_pal52.py
+PASS bash syntax
+test_decay_exact_prefix_and_quota (__main__.BranchTest.test_decay_exact_prefix_and_quota) ... ok
+test_design (__main__.ProtocolTest.test_design) ... ok
+test_summary_full_and_incomplete (__main__.ProtocolTest.test_summary_full_and_incomplete) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.136s
+
+OK
+PASS source archive metadata audit: 256/256 PAL50 stage rows, acquisition binding, initial-to-final lineage, protocol, metrics and acquisition costs.
+GPU/CUDA training, real binary hashes, upstream GPU FAISS, and W&B online connection NOT executed in this CPU packaging environment.
