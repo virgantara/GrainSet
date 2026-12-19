@@ -1,0 +1,26 @@
+{
+  "badge": {
+    "commit": "a2d18acd372cf0f61d9e75bfb0c879c107fbf9f6",
+    "files": {
+      "README.md": "3bb955af6da9c82200cfe7bab15c02777067c69b28bac9ab9a69ae05baf8d633",
+      "query_strategies/badge_sampling.py": "055b0bab0e03fad216c6534c9654d8281f44ede338cd0a6fffb0d01097e6ffe9",
+      "query_strategies/strategy.py": "e89b5fc84a00410a2a2fde675ee2443eef3bc874297a2a207e0fc8bd6294c6b5"
+    },
+    "repo": "JordanAsh/badge"
+  },
+  "coreset": {
+    "commit": "5b9d49197138671ccccce5fe2346a562866068cd",
+    "files": {
+      "README.md": "9769ae7e198118f0aeeb4d8c6303ec26d6a209cf3661d3caa05b942738e2ea65"
+    },
+    "repo": "ozansener/active_learning_coreset"
+  },
+  "google": {
+    "commit": "efedd8f1c45421ee13af2b9ff593ad31f3835942",
+    "files": {
+      "sampling_methods/kcenter_greedy.py": "6ef1613420dc7f5618750f2d0e1f43e2fd12a1007ec45e3611ef5fa13fe79b5c",
+      "sampling_methods/sampling_def.py": "3c6da03f24d33cff974902101ec1f47ed3b016fc3b39650356aa7005c9fff464"
+    },
+    "repo": "google/active-learning"
+  }
+}
