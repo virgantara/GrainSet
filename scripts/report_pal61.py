@@ -11,7 +11,8 @@ import report_final as f
 
 GROUPS = (("Pelatihan standar (1 model, jadwal 5/10/20/30/40%)", "BADGE-K1", ("RANDOM-K1", "MARGIN-K1", "TAILOR-K1")),
           ("Komite 3 model + jadwal rapat", "FIXED-K3", ("MARGIN-FIXED-K3", "TAILOR-FIXED-K3")),
-          ("Usulan vs pelatihan standar", "FIXED-K3", ("BADGE-K1", "RANDOM-K1", "MARGIN-K1", "TAILOR-K1")))
+          ("Usulan vs pelatihan standar", "FIXED-K3", ("BADGE-K1", "RANDOM-K1", "MARGIN-K1", "TAILOR-K1")),
+          ("Efek pelatihan pada Margin", "MARGIN-FIXED-K3", ("MARGIN-K1",)), ("Efek pelatihan pada TAILOR", "TAILOR-FIXED-K3", ("TAILOR-K1",)))
 
 
 def main():
